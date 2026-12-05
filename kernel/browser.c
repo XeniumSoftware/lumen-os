@@ -1,0 +1,255 @@
+#include "browser.h"
+#include "gfx.h"
+#include "lib.h"
+#include "vfs.h"
+
+#ifdef __x86_64__
+#define ARCHSTR "64-bit"
+#else
+#define ARCHSTR "32-bit"
+#endif
+
+#define TB 30
+#define BAR 44
+#define URLN 128
+#define HN 16
+#define MAXH 96
+#define MAXL 32
+#define BLUE RGB(0, 90, 220)
+#define INK  RGB(28, 28, 32)
+
+static const char home_page[] =
+ "<h1>Xenium OS Browser</h1>"
+ "<p>Welcome. This is the web browser for Lumen OS.</p>"
+ "<h2>Start here</h2>"
+ "<ul><li><a href=\"xenium://about\">About Xenium</a></li>"
+ "<li><a href=\"file:///home/user/site/index.html\">Local demo site</a></li>"
+ "<li><a href=\"file:///etc/motd\">/etc/motd</a></li></ul>"
+ "<p>Type a file path (like /home/user/readme.txt) or a xenium:// address in the bar above and press Enter. "
+ "Use the up and down arrow keys to scroll.</p>";
+static const char about_page[] =
+ "<h1>About Xenium</h1>"
+ "<p>Xenium OS Browser, build for Lumen OS " ARCHSTR ".</p>"
+ "<hr><h2>Supported</h2>"
+ "<ul><li>xenium:// pages and local files</li><li>Headings, paragraphs, lists, links, rules</li>"
+ "<li>Back, forward, reload, scrolling</li></ul>"
+ "<h2>Not yet</h2>"
+ "<ul><li>http and https (Lumen has no network stack yet)</li><li>Images, CSS, JavaScript</li></ul>"
+ "<p><a href=\"xenium://home\">Back to start page</a></p>";
+static const char err_net[] =
+ "<h1>Can't reach that address</h1><p>Lumen OS has no network stack yet, so http and https pages can't load. "
+ "Local files and xenium:// pages work.</p><p><a href=\"xenium://home\">Go to start page</a></p>";
+static const char err_404[] =
+ "<h1>Page not found</h1><p>Nothing exists at that address.</p><p><a href=\"xenium://home\">Go to start page</a></p>";
+
+static char url[URLN], hist[HN][URLN], ed[URLN];
+static int selall, hn, hp, edn, editing, scroll, total, viewh;
+static struct { int x, y, w, h, l; } hits[MAXH];
+static int nh, nl;
+static char links[MAXL][96];
+
+/* ---------- navigation ---------- */
+static int has(const char *s, const char *sub) { return strstr(s, sub) != 0; }
+static void cpy(char *d, const char *s, size_t cap) { size_t l = strlen(s); if (l >= cap) l = cap - 1; memcpy(d, s, l); d[l] = 0; }
+
+static void normalise(const char *in, char *out) {
+    char t[URLN]; cpy(t, in, sizeof t);
+    char *p = t; while (*p == ' ') p++;
+    size_t l = strlen(p); while (l && p[l - 1] == ' ') p[--l] = 0;
+    if (!strncmp(p, "xenium://", 9) || !strncmp(p, "file://", 7)) cpy(out, p, URLN);
+    else if (!strncmp(p, "xenium:", 7)) { cpy(out, "xenium://", URLN); cpy(out + 9, p + 7, URLN - 9); }
+    else if (p[0] == '/') { cpy(out, "file://", URLN); cpy(out + 7, p, URLN - 7); }
+    else if (has(p, "://")) cpy(out, p, URLN);
+    else if (vfs_lookup(vfs_lookup(vfs_root(), "/home/user"), p)) { cpy(out, "file:///home/user/", URLN); cpy(out + 18, p, URLN - 18); }
+    else cpy(out, p[0] ? p : "xenium://home", URLN);
+}
+static void resolve(const char *href, char *out) {
+    if (has(href, "://")) cpy(out, href, URLN);
+    else if (href[0] == '/') { cpy(out, "file://", URLN); cpy(out + 7, href, URLN - 7); }
+    else if (!strncmp(url, "file://", 7)) {
+        size_t l = strlen(url); while (l > 7 && url[l - 1] != '/') l--;
+        char t[URLN]; if (l >= URLN - 1) l = URLN - 2;
+        memcpy(t, url, l); t[l] = 0;
+        size_t r = strlen(href); if (l + r >= URLN) r = URLN - l - 1;
+        memcpy(t + l, href, r); t[l + r] = 0; cpy(out, t, URLN);
+    } else cpy(out, href, URLN);
+}
+static void go(const char *u, int push) {
+    normalise(u, url);
+    if (push) {
+        if (hp < hn - 1) hn = hp + 1;
+        if (hn == HN) { for (int i = 1; i < HN; i++) memcpy(hist[i - 1], hist[i], URLN); hn--; }
+        cpy(hist[hn++], url, URLN); hp = hn - 1;
+    }
+    scroll = 0; editing = 0; cpy(ed, url, URLN); edn = strlen(ed);
+}
+void browser_init(void) { hn = hp = 0; go("xenium://home", 1); }
+
+static const char *fetch(size_t *len, int *html) {
+    const char *s; *html = 1;
+    if (!strcmp(url, "xenium://home")) s = home_page;
+    else if (!strcmp(url, "xenium://about")) s = about_page;
+    else if (!strncmp(url, "file://", 7)) {
+        struct vnode *f = vfs_lookup(vfs_root(), url + 7);
+        if (!f || f->type != VF) { s = err_404; }
+        else {
+            *len = f->size; const char *d = f->data ? f->data : "";
+            size_t i = 0; while (i < f->size && (d[i] == ' ' || d[i] == '\n')) i++;
+            *html = (i < f->size && d[i] == '<');
+            return d;
+        }
+    } else if (has(url, "://") || has(url, ".")) s = err_net;
+    else s = err_404;
+    *len = strlen(s);
+    return s;
+}
+
+/* ---------- layout / render ---------- */
+static int lx0, ly0, lbot, lmaxw, lcx, lcy, lfont, lind, llink, lcurh, lskip, ldraw;
+static uint32_t lcol;
+static int lh(void) { return fonts[lfont].h + 8; }
+static void newline(void) { if (lcx > 0) { lcy += lcurh; lcx = 0; } }
+static int visible(int hh) { return ldraw && lcy >= ly0 && lcy + hh <= lbot; }
+static void word(const char *w) {
+    int ww = gfx_text_w(lfont, w), sp = gfx_text_w(lfont, " "), hh = lh();
+    if (lcx > 0 && lcx + ww > lmaxw - lind) newline();
+    int x = lx0 + lind + lcx;
+    if (visible(hh)) {
+        gfx_text(lfont, x, lcy, w, lcol, 255);
+        if (llink >= 0) {
+            gfx_rect(x, lcy + hh - 6, ww, 1, lcol, 255);
+            if (nh < MAXH) hits[nh++] = (typeof(hits[0])){ x, lcy, ww, hh, llink };
+        }
+    }
+    lcx += ww + sp; lcurh = hh;
+}
+static void tagname(const char *t, char *name, int *closing) {
+    int i = 0; *closing = 0;
+    if (*t == '/') { *closing = 1; t++; }
+    while (*t && *t != ' ' && *t != '/' && *t != '>' && i < 11) { char c = *t++; name[i++] = (c >= 'A' && c <= 'Z') ? c + 32 : c; }
+    name[i] = 0;
+}
+static void layout(const char *s, size_t n, int html) {
+    char wb[64]; int wn = 0;
+    #define FLUSH() do { if (wn) { wb[wn] = 0; if (!lskip) word(wb); wn = 0; } } while (0)
+    for (size_t i = 0; i < n; i++) {
+        char c = s[i];
+        if (html && c == '<') {
+            FLUSH();
+            size_t j = i + 1; while (j < n && s[j] != '>') j++;
+            char tag[160]; size_t tl = j - i - 1; if (tl > 159) tl = 159;
+            memcpy(tag, s + i + 1, tl); tag[tl] = 0;
+            char nm[12]; int cl; tagname(tag, nm, &cl);
+            if (!strcmp(nm, "h1") || !strcmp(nm, "h2")) {
+                newline(); if (lcy > ly0 - scroll) lcy += 8;
+                if (!cl) { lfont = nm[1] == '1' ? FONT_TITLE : FONT_BOLD; } else { lfont = FONT_REGULAR; lcy += 6; }
+            } else if (!strcmp(nm, "p")) { newline(); if (!cl) lcy += 6; }
+            else if (!strcmp(nm, "br")) newline();
+            else if (!strcmp(nm, "ul") || !strcmp(nm, "ol")) { newline(); lind = cl ? 0 : 28; }
+            else if (!strcmp(nm, "li") && !cl) { newline(); if (visible(lh())) gfx_circle(lx0 + 12, lcy + lh() / 2 - 2, 3, INK, 255); }
+            else if (!strcmp(nm, "hr")) { newline(); if (visible(4)) gfx_rect(lx0, lcy + 4, lmaxw, 1, RGB(200, 202, 210), 255); lcy += 12; }
+            else if (!strcmp(nm, "title") || !strcmp(nm, "style") || !strcmp(nm, "script")) lskip = !cl;
+            else if (!strcmp(nm, "a")) {
+                if (cl) { llink = -1; lcol = INK; }
+                else {
+                    char *h = strstr(tag, "href=\"");
+                    if (h && nl < MAXL) {
+                        h += 6; int k = 0; while (h[k] && h[k] != '"' && k < 95) { links[nl][k] = h[k]; k++; }
+                        links[nl][k] = 0; llink = nl++; lcol = BLUE;
+                    }
+                }
+            }
+            i = j;
+        } else if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            FLUSH();
+            if (!html && c == '\n') { if (lcx == 0) lcy += lh() / 2; newline(); }
+        } else if (c >= 32 && c < 127 && wn < 62) {
+            if (html && c == '&') {
+                if (!strncmp(s + i, "&amp;", 5)) { c = '&'; i += 4; }
+                else if (!strncmp(s + i, "&lt;", 4)) { c = '<'; i += 3; }
+                else if (!strncmp(s + i, "&gt;", 4)) { c = '>'; i += 3; }
+                else if (!strncmp(s + i, "&nbsp;", 6)) { FLUSH(); i += 5; continue; }
+            }
+            wb[wn++] = c;
+        }
+    }
+    FLUSH();
+    newline();
+}
+
+static void button(int cx, int cy, const char *g, int on) {
+    gfx_circle(cx, cy, 13, on ? RGB(214, 216, 224) : RGB(232, 233, 238), 255);
+    gfx_text(FONT_BOLD, cx - gfx_text_w(FONT_BOLD, g) / 2, cy - 9, g, on ? RGB(50, 50, 58) : RGB(170, 172, 180), 255);
+}
+
+void browser_draw(int x, int y, int w, int h, int maxed) {
+    (void)maxed;
+    int by = y + TB + 1;
+    gfx_rect(x, by, w, BAR, RGB(240, 240, 244), 255);
+    gfx_rect(x, by + BAR, w, 1, 0x000000, 28);
+    int cy = by + BAR / 2;
+    button(x + 22, cy, "<", hp > 0); button(x + 54, cy, ">", hp < hn - 1); button(x + 86, cy, "R", 1);
+    int fx = x + 112, fw = w - 128;
+    gfx_rrect(fx, cy - 14, fw, 28, 14, editing ? RGB(10, 110, 255) : RGB(205, 207, 214), 255);
+    gfx_rrect(fx + 1, cy - 13, fw - 2, 26, 13, 0xFFFFFF, 255);
+    char buf[URLN + 2]; cpy(buf, editing ? ed : url, URLN);
+    if (editing && !selall) { size_t l = strlen(buf); buf[l] = '_'; buf[l + 1] = 0; }
+    char *t = buf; while (gfx_text_w(FONT_REGULAR, t) > fw - 28 && *t) t++;
+    if (editing && selall) gfx_rect(fx + 12, cy - 10, gfx_text_w(FONT_REGULAR, t) + 4, 20, RGB(176, 208, 255), 255);
+    gfx_text(FONT_REGULAR, fx + 14, cy - 9, t, INK, 255);
+
+    size_t n; int html; const char *src = fetch(&n, &html);
+    lx0 = x + 28; ly0 = by + BAR + 12; lbot = y + h - 6; lmaxw = w - 60;
+    viewh = lbot - ly0;
+    lcx = 0; lcy = ly0 - scroll; lfont = FONT_REGULAR; lind = 0; llink = -1; lcurh = lh(); lskip = 0; ldraw = 1; lcol = INK;
+    nh = 0; nl = 0;
+    layout(src, n, html);
+    total = lcy - (ly0 - scroll);
+    int maxs = total > viewh ? total - viewh : 0;
+    if (scroll > maxs) scroll = maxs;
+    if (total > viewh) {
+        int th = viewh * viewh / total; if (th < 24) th = 24;
+        int ty = ly0 + (maxs ? scroll * (viewh - th) / maxs : 0);
+        gfx_rrect(x + w - 10, ty, 5, th, 2, RGB(150, 152, 162), 255);
+    }
+}
+
+void browser_click(int mx, int my, int wx, int wy, int ww) {
+    int by = wy + TB + 1, cy = by + BAR / 2;
+    if (my >= by && my < by + BAR) {
+        int dy = my - cy;
+        for (int i = 0; i < 3; i++) {
+            int dx = mx - (wx + 22 + 32 * i);
+            if (dx * dx + dy * dy <= 169) {
+                if (i == 0 && hp > 0) { hp--; go(hist[hp], 0); }
+                else if (i == 1 && hp < hn - 1) { hp++; go(hist[hp], 0); }
+                else if (i == 2) { char u[URLN]; cpy(u, url, URLN); go(u, 0); }
+                return;
+            }
+        }
+        if (mx >= wx + 112 && mx < wx + ww - 16) { if (!editing) { editing = 1; cpy(ed, url, URLN); edn = strlen(ed); selall = 1; } }
+        else editing = 0;
+        return;
+    }
+    editing = 0;
+    for (int i = 0; i < nh; i++)
+        if (mx >= hits[i].x && mx < hits[i].x + hits[i].w && my >= hits[i].y && my < hits[i].y + hits[i].h) {
+            char u[URLN]; resolve(links[hits[i].l], u); go(u, 1); return;
+        }
+}
+
+void browser_key(char c) {
+    int maxs = total > viewh ? total - viewh : 0;
+    if (c == 0x1C) { scroll -= 48; if (scroll < 0) scroll = 0; return; }
+    if (c == 0x1D) { scroll += 48; if (scroll > maxs) scroll = maxs; return; }
+    if (!editing) {
+        if (c == 0x1E && hp > 0) { hp--; go(hist[hp], 0); return; }
+        if (c == 0x1F && hp < hn - 1) { hp++; go(hist[hp], 0); return; }
+        if (c >= 32 && c < 127) { editing = 1; edn = 0; ed[0] = 0; selall = 0; }
+        else return;
+    }
+    if (selall && c != '\n') { edn = 0; ed[0] = 0; selall = 0; if (c == '\b') return; }
+    if (c == '\n') { char u[URLN]; cpy(u, ed, URLN); go(u, 1); }
+    else if (c == '\b') { if (edn > 0) ed[--edn] = 0; }
+    else if (c >= 32 && c < 127 && edn < URLN - 2) { ed[edn++] = c; ed[edn] = 0; }
+}
