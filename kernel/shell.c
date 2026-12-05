@@ -10,22 +10,27 @@
 #define ARCHUN "i686"
 #endif
 
-/* ================= terminal buffer ================= */
+/* ================= terminal buffer =================
+ * Lines hold printable text plus inline control bytes:
+ *   0x01..0x07 colour (7 = default)   0x0E jump to info column   0x10 logo here   0x11 colour swatches */
 #define COLS 64
+#define LN 112
 #define TL 256
-static char tl[TL][COLS + 1];
-static int th, tcol, tcount = 1;
+static char tl[TL][LN];
+static int th, tcol, tvis, tcount = 1;
 
-static void newline(void) { th = (th + 1) % TL; tl[th][0] = 0; tcol = 0; if (tcount < TL) tcount++; }
-static void raw(char c) { if (tcol >= COLS) newline(); tl[th][tcol++] = c; tl[th][tcol] = 0; }
+static void newline(void) { th = (th + 1) % TL; tl[th][0] = 0; tcol = 0; tvis = 0; if (tcount < TL) tcount++; }
+static void store(char c) { if (tcol < LN - 1) { tl[th][tcol++] = c; tl[th][tcol] = 0; } }
+static void raw(char c) { if (tvis >= COLS) newline(); store(c); tvis++; }
 static void term_putc(char c) {
     if (c == '\n') newline();
-    else if (c == '\t') { do raw(' '); while (tcol & 3); }
+    else if (c == '\t') { do raw(' '); while (tvis & 3); }
+    else if ((c >= 1 && c <= 7) || c == 0x0E || c == 0x10 || c == 0x11) { store(c); if (c >= 0x0E) tvis += 22; }
     else if (c >= 32 && c < 127) raw(c);
 }
 void term_putn(const char *s, size_t n) { for (size_t i = 0; i < n; i++) term_putc(s[i]); }
 static void term_puts(const char *s) { term_putn(s, strlen(s)); }
-static void term_clear(void) { th = 0; tcol = 0; tcount = 1; tl[0][0] = 0; }
+static void term_clear(void) { th = 0; tcol = 0; tvis = 0; tcount = 1; tl[0][0] = 0; }
 
 /* ================= shell ================= */
 static struct vnode *cwd;
@@ -56,6 +61,7 @@ static void err(const char *cmd, const char *msg, const char *arg) {
 typedef void (*cmdfn)(int, char **, const char *, size_t);
 
 static void c_help(int c, char **v, const char *in, size_t n);
+static void c_neofetch(int c, char **v, const char *in, size_t n);
 static void c_ls(int c, char **v, const char *in, size_t n) {
     (void)in; (void)n;
     int lng = 0; const char *path = 0;
@@ -207,9 +213,50 @@ static const struct { const char *name; cmdfn fn; const char *help; } cmds[] = {
     { "cp", c_cp, "copy file" }, { "mv", c_mv, "move file" }, { "grep", c_grep, "filter lines" },
     { "wc", c_wc, "lines words bytes" }, { "head", c_head, "first lines (-n N)" }, { "clear", c_clear, "clear screen" },
     { "uname", c_uname, "system info (-a, -m)" }, { "whoami", c_whoami, "current user" }, { "mem", c_mem, "heap usage" },
-    { "uptime", c_uptime, "time since boot" }, { "reboot", c_reboot, "restart" },
+    { "uptime", c_uptime, "time since boot" }, { "neofetch", c_neofetch, "system information" }, { "reboot", c_reboot, "restart" },
 };
 #define NCMD ((int)(sizeof cmds / sizeof cmds[0]))
+static void cpu_brand(char *o, size_t cap) {
+    unsigned a, b, c, d, r[12];
+    asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0x80000000u), "c"(0));
+    if (a < 0x80000004u) { memcpy(o, "unknown", 8); return; }
+    for (int i = 0; i < 3; i++) {
+        asm volatile("cpuid" : "=a"(r[i * 4]), "=b"(r[i * 4 + 1]), "=c"(r[i * 4 + 2]), "=d"(r[i * 4 + 3]) : "a"(0x80000002u + i), "c"(0));
+    }
+    char t[49]; memcpy(t, r, 48); t[48] = 0;
+    const char *p = t; while (*p == ' ') p++;
+    size_t l = strlen(p); if (l > cap - 1) l = cap - 1;
+    memcpy(o, p, l); o[l] = 0;
+}
+static void kv(const char *k, const char *v) { out("\x0E"); out("\x02"); out(k); out("\x07"); out(": "); out(v); out("\n"); }
+static void c_neofetch(int c, char **v, const char *in, size_t n) {
+    (void)c; (void)v; (void)in; (void)n;
+    char b[64]; size_t u, t; heap_stats(&u, &t);
+    out("\x10\x0E\x03" "user" "\x07" "@" "\x03" "lumen\n");
+    out("\x0E\x05" "-----------\n");
+    kv("OS", "Lumen OS 0.4 " ARCHUN);
+    kv("Kernel", "lumen " ARCHUN);
+    unsigned long sec = timer_ticks() / 100;
+    char *p = b; unsigned long m = sec / 60, sc = sec % 60; char tmp[12]; int i;
+    i = 0; do { tmp[i++] = '0' + m % 10; m /= 10; } while (m); while (i) *p++ = tmp[--i];
+    memcpy(p, " min ", 5); p += 5;
+    i = 0; do { tmp[i++] = '0' + sc % 10; sc /= 10; } while (sc); while (i) *p++ = tmp[--i];
+    memcpy(p, " s", 3); kv("Uptime", b);
+    kv("Shell", "lsh");
+    p = b; unsigned long w = gfx_w(), h = gfx_h();
+    i = 0; do { tmp[i++] = '0' + w % 10; w /= 10; } while (w); while (i) *p++ = tmp[--i];
+    *p++ = 'x';
+    i = 0; do { tmp[i++] = '0' + h % 10; h /= 10; } while (h); while (i) *p++ = tmp[--i];
+    *p = 0; kv("Resolution", b);
+    kv("Terminal", "Lumen Terminal");
+    char cpu[40]; cpu_brand(cpu, sizeof cpu); kv("CPU", cpu);
+    p = b; unsigned long uk = u / 1024, tm = t / (1024 * 1024);
+    i = 0; do { tmp[i++] = '0' + uk % 10; uk /= 10; } while (uk); while (i) *p++ = tmp[--i];
+    memcpy(p, " KB / ", 6); p += 6;
+    i = 0; do { tmp[i++] = '0' + tm % 10; tm /= 10; } while (tm); while (i) *p++ = tmp[--i];
+    memcpy(p, " MB heap", 9); kv("Memory", b);
+    out("\x11\n");
+}
 static void c_help(int c, char **v, const char *in, size_t n) {
     (void)c; (void)v; (void)in; (void)n;
     for (int i = 0; i < NCMD; i++) { out(cmds[i].name); out("\t- "); out(cmds[i].help); out("\n"); }
@@ -292,6 +339,32 @@ void term_key(char c) {
     else if (c >= 32 && c < 127 && inlen < (int)sizeof inbuf - 1) inbuf[inlen++] = c;
 }
 
+static const uint32_t pal[8] = { 0, RGB(90, 255, 120), RGB(120, 190, 255), RGB(190, 140, 255),
+                                 RGB(255, 210, 90), RGB(130, 134, 146), RGB(255, 100, 100), RGB(225, 225, 230) };
+#define INFOX 150
+static void draw_line(int ox, int ly, const char *s) {
+    char seg[LN]; int sn = 0, px = 0; uint32_t col = pal[7];
+    for (int i = 0;; i++) {
+        char c = s[i];
+        if (c == 0 || (c >= 1 && c <= 7) || c == 0x0E || c == 0x10 || c == 0x11) {
+            if (sn) { seg[sn] = 0; gfx_text(FONT_REGULAR, ox + px, ly, seg, col, 255); px += gfx_text_w(FONT_REGULAR, seg); sn = 0; }
+            if (!c) break;
+            if (c <= 7) col = pal[c];
+            else if (c == 0x0E) px = INFOX;
+            else if (c == 0x10) {                       /* logo: gradient squircle with a ring */
+                gfx_rrect_vgrad(ox, ly, 120, 120, 28, RGB(176, 120, 255), RGB(60, 90, 230), 255);
+                gfx_circle(ox + 60, ly + 60, 32, 0xFFFFFF, 235);
+                gfx_circle(ox + 60, ly + 60, 24, RGB(112, 100, 240), 255);
+                gfx_circle(ox + 60, ly + 60, 10, 0xFFFFFF, 255);
+            } else {                                    /* swatches */
+                static const uint32_t sw[8] = { RGB(70, 70, 76), RGB(255, 100, 100), RGB(90, 255, 120), RGB(255, 210, 90),
+                                                RGB(120, 190, 255), RGB(190, 140, 255), RGB(110, 230, 230), RGB(235, 235, 240) };
+                for (int k = 0; k < 8; k++) gfx_rrect(ox + INFOX + k * 26, ly + 2, 22, 14, 3, sw[k], 255);
+            }
+        } else seg[sn++] = c;
+    }
+}
+
 void term_draw(int x, int y, int w, int h, int maxed) {
     gfx_rrect_ex(x, y + 30, w, h - 30, maxed ? 0 : 10, RGB(30, 30, 34), RGB(18, 18, 22), 255, 12);
     int rows = (h - 30 - 16) / 20;
@@ -300,7 +373,7 @@ void term_draw(int x, int y, int w, int h, int maxed) {
     for (int k = 0; k < n; k++) {
         if (n - k > avail) continue;
         int idx = ((th - (n - k)) % TL + TL) % TL;
-        gfx_text(FONT_REGULAR, x + 16, y + 40 + k * 20, tl[idx], RGB(225, 225, 230), 255);
+        draw_line(x + 16, y + 40 + k * 20, tl[idx]);
     }
     char pr[128], ln[200]; prompt_str(pr, sizeof pr);
     int py = y + 40 + n * 20, px = x + 16;

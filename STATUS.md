@@ -12,6 +12,13 @@ Done: M0-M4 (shell level): bootloader (32+64), graphics engine, Inter font, GDT/
   interactive shell in Terminal (kernel/shell.c): ls cd pwd cat echo mkdir touch rm cp mv grep wc head clear uname mem uptime reboot, > >> |.
 Xenium OS Browser (kernel/browser.c, dock icon X): xenium:// pages + local files from the VFS, HTML subset
   (h1 h2 p br ul/li hr a), address bar, back/forward/reload, arrow-key scrolling. No http(s): no network stack yet.
-Next (M5): E820 physical page allocator, paging per process, TSS + ring 3, syscalls, fork/exec, ELF loader, run programs from /bin.
+neofetch (shell.c): coloured info + drawn logo; terminal lines carry inline control codes (colour, info column, logo, swatches).
+Roadmap, one feature at a time (finish + test each before starting the next):
+  1. neofetch                        DONE
+  2. ATA disk driver + persistent filesystem (survives reboot)
+  3. Installer: boot live image -> partition/format disk -> copy system -> boots from disk, no USB needed
+  4. Networking: PCI scan, NIC driver (e1000/RTL8139), Ethernet/ARP/IPv4/ICMP(ping), UDP/DHCP/DNS, TCP, HTTP in the browser
+  5. M5 proper: physical memory manager, paging, ring 3, syscalls, fork/exec, ELF
+Old note (M5): E820 physical page allocator, paging per process, TSS + ring 3, syscalls, fork/exec, ELF loader, run programs from /bin.
 Note: commands are currently built into the kernel; there is no user mode yet.
 Known: BIOS only (no UEFI), clock/battery are placeholders, serial log on COM1.
