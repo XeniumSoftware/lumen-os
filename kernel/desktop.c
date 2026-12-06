@@ -54,6 +54,7 @@ static void dock_geom(int *bx, int *by, int *bw, int *bh) {
     *bw = DOCK_N * DSZ + (DOCK_N - 1) * DGAP + DPAD * 2; *bh = DSZ + DPAD * 2 - 4;
     *bx = (gfx_w() - *bw) / 2; *by = gfx_h() - *bh - 10;
 }
+void desktop_dock_rect(int *bx, int *by, int *bw, int *bh) { dock_geom(bx, by, bw, bh); }
 int desktop_dock_hit(int px, int py) {
     int bx, by, bw, bh; dock_geom(&bx, &by, &bw, &bh);
     if (px < bx || py < by || px >= bx + bw || py >= by + bh) return -1;
@@ -72,6 +73,7 @@ void desktop_dock(unsigned running) {
         { "N",  RGB(255, 228, 110), RGB(255, 184, 30) },
         { "M",  RGB(120, 235, 140), RGB(30, 170, 70)  },
         { "G",  RGB(190, 190, 200), RGB(110, 110, 125) },
+        { "I",  RGB(255, 150, 120), RGB(215, 55, 95)   },
     };
     int n = DOCK_N, sz = DSZ, gap = DGAP, pad = DPAD;
     int bx, by, bw, bh; dock_geom(&bx, &by, &bw, &bh);

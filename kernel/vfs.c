@@ -1,8 +1,14 @@
 #include "vfs.h"
+#ifdef __x86_64__
+struct userbin { const char *name; const unsigned char *data; unsigned len; };
+extern const struct userbin userbins[];
+extern const int nuserbins;
+#endif
 #include "lib.h"
 #include "shell.h"
 
 static struct vnode *root;
+unsigned vfs_gen;                       /* bumped on every change; the persistence layer watches it */
 struct vnode *vfs_root(void) { return root; }
 
 static struct vnode *mk(const char *name, int type, struct vnode *parent) {
@@ -53,6 +59,7 @@ struct vnode *vfs_create(struct vnode *cwd, const char *path, int type) {
     if (s == 0) par = cwd;
     else { memcpy(dir, path, s); dir[s] = 0; par = vfs_lookup(cwd, dir); }
     if (!par || par->type != VD || find(par, name)) return 0;
+    vfs_gen++;
     return mk(name, type, par);
 }
 int vfs_unlink(struct vnode *n) {
@@ -62,6 +69,7 @@ int vfs_unlink(struct vnode *n) {
     if (p->child == n) p->child = n->next;
     else { struct vnode *t = p->child; while (t->next != n) t = t->next; t->next = n->next; }
     kfree(n->data); kfree(n);
+    vfs_gen++;
     return 0;
 }
 int vfs_write(struct vnode *n, const char *buf, size_t len, int append) {
@@ -76,6 +84,7 @@ int vfs_write(struct vnode *n, const char *buf, size_t len, int append) {
         n->data = d; n->cap = nc;
     }
     memcpy(n->data + n->size, buf, len); n->size += len; n->data[n->size] = 0;
+    vfs_gen++;
     return 0;
 }
 void vfs_path(struct vnode *n, char *out, size_t cap) {
@@ -107,6 +116,14 @@ void vfs_init(void) {
         "<li><a href=\"xenium://home\">Xenium start page</a></li></ul>"
         "<p>Edit this file from the shell: echo \"&lt;h1&gt;Hi&lt;/h1&gt;\" &gt; /home/user/site/new.html</p>");
     put("/home/user/site/page2.html", "<h1>Page two</h1><p>Relative links work.</p><p><a href=\"index.html\">Back to the demo site</a></p>");
+#ifdef __x86_64__
+    for (int i = 0; i < nuserbins; i++) {                       /* programs built from user/ */
+        char path[48] = "/bin/";
+        strcpy(path + 5, userbins[i].name);
+        struct vnode *f = vfs_create(root, path, VF);
+        if (f) vfs_write(f, (const char *)userbins[i].data, userbins[i].len, 0);
+    }
+#endif
     put("/etc/hostname", "lumen\n");
     put("/etc/motd", "Welcome to Lumen OS.\nType 'help' for a list of commands.\n");
     put("/home/user/readme.txt", "Lumen OS\nA small Unix-like system written from scratch.\nTry: ls, cat, echo hi > file, grep, wc, mem\n");

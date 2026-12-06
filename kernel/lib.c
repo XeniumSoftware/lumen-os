@@ -24,3 +24,6 @@ char *strstr(const char *h, const char *n) {
     for (; *h; h++) if (*h == *n && !strncmp(h, n, l)) return (char *)h;
     return 0;
 }
+char *strcpy(char *d, const char *s) { char *r = d; while ((*d++ = *s++)); return r; }
+char *strncpy_(char *d, const char *s, size_t max) { size_t i = 0; for (; i < max && s[i]; i++) d[i] = s[i]; d[i] = 0; return d; }
+void utoa_dec(unsigned long v, char *out) { char t[24]; int i = 0; do { t[i++] = '0' + v % 10; v /= 10; } while (v); int j = 0; while (i) out[j++] = t[--i]; out[j] = 0; }

@@ -3,6 +3,15 @@
 #include "vfs.h"
 #include "gfx.h"
 #include "input.h"
+#include "pfs.h"
+#include "net.h"
+#include "wm.h"
+#include "tty.h"
+#ifdef __x86_64__
+#include "proc.h"
+#endif
+#include "pci.h"
+#include "ata.h"
 
 #ifdef __x86_64__
 #define ARCHUN "x86_64"
@@ -34,6 +43,9 @@ static void term_clear(void) { th = 0; tcol = 0; tvis = 0; tcount = 1; tl[0][0] 
 
 /* ================= shell ================= */
 static struct vnode *cwd;
+static int fgpid;                       /* user program that owns the terminal, 0 = none */
+int shell_fg_pid(void) { return fgpid; }
+int shell_busy(void) { return fgpid != 0; }
 static char inbuf[100]; static int inlen;
 
 /* output of the running command is captured, then routed (terminal / file / next pipe stage) */
@@ -62,6 +74,15 @@ typedef void (*cmdfn)(int, char **, const char *, size_t);
 
 static void c_help(int c, char **v, const char *in, size_t n);
 static void c_neofetch(int c, char **v, const char *in, size_t n);
+static void c_lsblk(int c, char **v, const char *in, size_t n) {
+    (void)c; (void)v; (void)in; (void)n;
+    int f = ata_probe();
+    if (!f) { out("no ATA disks found\n"); return; }
+    for (int i = 0; i < 4; i++) {
+        if (!ata_devs[i].present) continue;
+        out("hd"); outn("abcd" + i, 1); out("\t"); outnum(ata_devs[i].sectors / 2048); out(" MB\t"); out(ata_devs[i].model); out("\n");
+    }
+}
 static void c_ls(int c, char **v, const char *in, size_t n) {
     (void)in; (void)n;
     int lng = 0; const char *path = 0;
@@ -206,14 +227,130 @@ static void c_head(int c, char **v, const char *in, size_t n) {
     while (i < len && lines > 0) { size_t j = i; while (j < len && text[j] != '\n') j++; outn(text + i, j - i); out("\n"); i = j + 1; lines--; }
 }
 
+static void c_fsinfo(int c, char **v, const char *in, size_t n) { (void)c; (void)v; (void)in; (void)n; out("persistence: "); out(pfs_status()); out("\n"); }
+static void c_sync(int c, char **v, const char *in, size_t n) {
+    (void)c; (void)v; (void)in; (void)n;
+    if (!pfs_mounted()) { out("sync: persistence is not set up (see fsinfo)\n"); return; }
+    out(pfs_save() ? "sync: write failed\n" : "saved\n");
+}
+static void c_fsformat(int c, char **v, const char *in, size_t n) {
+    (void)in; (void)n;
+    if (c < 2 || strcmp(v[1], "YES")) {
+        out("fsformat sets up persistent storage on the disk Lumen booted from.\nIt uses the disk area starting at 1 MiB (LBA 2048): anything stored there is overwritten.\nRun  fsformat YES  to continue.\n");
+        return;
+    }
+    int r = pfs_format();
+    if (r) { out("fsformat failed: "); out(pfs_status()); out("\n"); } else out("done: your files are saved automatically from now on\n");
+}
+
+/* ---- network commands: they start a job and return at once; results arrive in the terminal later ---- */
+static void say_async(const char *s) { term_putn(s, strlen(s)); wm_invalidate(); }
+static void c_ifconfig(int c, char **v, const char *in, size_t n) { (void)c; (void)v; (void)in; (void)n; net_status(say_async); }
+static void c_dhcp(int c, char **v, const char *in, size_t n) { (void)c; (void)v; (void)in; (void)n; net_dhcp_restart(); out("requesting an address...\n"); }
+static void c_ping(int c, char **v, const char *in, size_t n) { (void)in; (void)n; if (c < 2) { out("usage: ping host\n"); return; } net_ping(v[1], say_async); }
+static void ns_done(void *ctx, uint32_t ip) {
+    char l[96], a[16];
+    if (!ip) { say_async("nslookup: no answer\n"); return; }
+    ip_str(ip, a); strcpy(l, (const char *)ctx); strcpy(l + strlen(l), " has address "); strcpy(l + strlen(l), a); strcpy(l + strlen(l), "\n"); say_async(l);
+}
+static char ns_name[64];
+static void c_nslookup(int c, char **v, const char *in, size_t n) {
+    (void)in; (void)n;
+    if (c < 2) { out("usage: nslookup name\n"); return; }
+    strncpy_(ns_name, v[1], 63); net_resolve(ns_name, ns_done, ns_name);
+}
+struct wjob { char file[64]; };
+static void wget_done(void *ctx, int status, const uint8_t *body, size_t len, const char *err) {
+    struct wjob *w = ctx; char l[160], t[16];
+    if (!status) { strcpy(l, "wget: "); strcpy(l + 6, err ? err : "failed"); strcpy(l + strlen(l), "\n"); say_async(l); kfree(w); return; }
+    utoa_dec((unsigned long)status, t); strcpy(l, "HTTP "); strcpy(l + 5, t); utoa_dec(len, t); strcpy(l + strlen(l), ", "); strcpy(l + strlen(l), t); strcpy(l + strlen(l), " bytes");
+    if (status == 200) {
+        struct vnode *f = vfs_create(cwd, w->file, VF);
+        if (!f) f = vfs_lookup(cwd, w->file);
+        if (f && f->type == VF) { vfs_write(f, (const char *)body, len, 0); strcpy(l + strlen(l), " -> "); strcpy(l + strlen(l), w->file); }
+    }
+    strcpy(l + strlen(l), "\n"); say_async(l); kfree(w);
+}
+static void c_wget(int c, char **v, const char *in, size_t n) {
+    (void)in; (void)n;
+    if (c < 2) { out("usage: wget http://host/path [file]\n"); return; }
+    struct wjob *w = kmalloc(sizeof *w);
+    if (!w) { err("wget", "out of memory", 0); return; }
+    if (c > 2) strncpy_(w->file, v[2], 63);
+    else { const char *b = v[1], *s = v[1]; for (; *s; s++) if (*s == '/') b = s + 1; strncpy_(w->file, *b ? b : "index.html", 63); }
+    http_get(v[1], wget_done, w);
+}
+static void c_cksum(int c, char **v, const char *in, size_t n) {
+    (void)in; (void)n;
+    if (c < 2) { out("usage: cksum file\n"); return; }
+    struct vnode *f = vfs_lookup(cwd, v[1]);
+    if (!f || f->type != VF) { err("cksum", "no such file", v[1]); return; }
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < f->size; i++) { crc ^= (uint8_t)f->data[i]; for (int k = 0; k < 8; k++) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1))); }
+    crc = ~crc;
+    char h[12]; for (int i = 0; i < 8; i++) h[i] = "0123456789abcdef"[(crc >> (28 - 4 * i)) & 15]; h[8] = 0;
+    out(h); out("  "); outnum(f->size); out("  "); out(v[1]); out("\n");
+}
+static void c_lspci(int c, char **v, const char *in, size_t n) {
+    (void)c; (void)v; (void)in; (void)n;
+    static const char H[] = "0123456789abcdef";
+    for (int i = 0; i < pci_count(); i++) {
+        const struct pci_dev *d = pci_get(i);
+        char l[48]; int o = 0;
+        l[o++] = H[d->bus >> 4]; l[o++] = H[d->bus & 15]; l[o++] = ':'; l[o++] = H[d->dev >> 4]; l[o++] = H[d->dev & 15]; l[o++] = ' ';
+        for (int k = 12; k >= 0; k -= 4) l[o++] = H[(d->vendor >> k) & 15];
+        l[o++] = ':'; for (int k = 12; k >= 0; k -= 4) l[o++] = H[(d->device >> k) & 15];
+        l[o++] = ' '; l[o++] = 'c'; l[o++] = 'l'; l[o++] = H[d->cls >> 4]; l[o++] = H[d->cls & 15]; l[o++] = '\n'; l[o] = 0;
+        out(l);
+    }
+}
+
+#ifdef __x86_64__
+static void c_ps(int c, char **v, const char *in, size_t n) {
+    (void)c; (void)v; (void)in; (void)n;
+    struct psinfo pi[MAXPROC]; int k;
+    proc_list(pi, MAXPROC, &k);
+    out("PID\tPPID\tSTATE\tNAME\n");
+    for (int i = 0; i < k; i++) {
+        outnum(pi[i].pid); out("\t"); outnum(pi[i].ppid); out("\t");
+        out(pi[i].state == 1 ? "run" : pi[i].state == 2 ? "wait" : "zombie"); out("\t"); out(pi[i].name); out("\n");
+    }
+}
+static void c_kill(int c, char **v, const char *in, size_t n) {
+    (void)in; (void)n;
+    if (c != 2) { out("usage: kill pid\n"); return; }
+    int pid = 0; for (const char *p = v[1]; *p >= '0' && *p <= '9'; p++) pid = pid * 10 + (*p - '0');
+    if (pid == fgpid && pid) { proc_interrupt(pid); return; }
+    if (proc_kill(pid)) err("kill", "no such process", v[1]);
+}
+static int has_slash(const char *p) { for (; *p; p++) if (*p == '/') return 1; return 0; }
+static int launch(int argc, char **argv) {          /* /bin programs run as real ring-3 processes */
+    struct vnode *v = vfs_lookup(cwd, argv[0]);
+    if (!v && !has_slash(argv[0]) && strlen(argv[0]) < 50) { char b[64] = "/bin/"; strcpy(b + 5, argv[0]); v = vfs_lookup(vfs_root(), b); }
+    if (!v) { err(argv[0], "command not found", 0); return 0; }
+    if (v->type != VF || !elf_check((const uint8_t *)v->data, v->size)) { err(argv[0], "not an executable", 0); return 0; }
+    int pid = proc_spawn(v, argc, argv, cwd);
+    if (pid < 0) { err(argv[0], "cannot start (out of memory or too many processes)", 0); return 0; }
+    tty_flush();
+    fgpid = pid;
+    return 1;
+}
+#endif
+
 static const struct { const char *name; cmdfn fn; const char *help; } cmds[] = {
+#ifdef __x86_64__
+    { "ps", c_ps, "list processes" }, { "kill", c_kill, "kill a process" },
+#endif
+    { "cksum", c_cksum, "CRC-32 of a file" }, { "ifconfig", c_ifconfig, "network status" }, { "dhcp", c_dhcp, "get an address again" }, { "ping", c_ping, "ping host" },
+    { "nslookup", c_nslookup, "look up a name" }, { "wget", c_wget, "download http://... to a file" }, { "lspci", c_lspci, "list PCI devices" },
+    { "fsinfo", c_fsinfo, "persistent storage state" }, { "sync", c_sync, "save files to disk now" }, { "fsformat", c_fsformat, "enable persistent storage" },
     { "help", c_help, "show this list" }, { "ls", c_ls, "list files (-l)" }, { "cd", c_cd, "change directory" },
     { "pwd", c_pwd, "print directory" }, { "cat", c_cat, "print files / stdin" }, { "echo", c_echo, "print text" },
     { "mkdir", c_mkdir, "make directory" }, { "touch", c_touch, "create empty file" }, { "rm", c_rm, "remove file/empty dir" },
     { "cp", c_cp, "copy file" }, { "mv", c_mv, "move file" }, { "grep", c_grep, "filter lines" },
     { "wc", c_wc, "lines words bytes" }, { "head", c_head, "first lines (-n N)" }, { "clear", c_clear, "clear screen" },
     { "uname", c_uname, "system info (-a, -m)" }, { "whoami", c_whoami, "current user" }, { "mem", c_mem, "heap usage" },
-    { "uptime", c_uptime, "time since boot" }, { "neofetch", c_neofetch, "system information" }, { "reboot", c_reboot, "restart" },
+    { "uptime", c_uptime, "time since boot" }, { "neofetch", c_neofetch, "system information" }, { "lsblk", c_lsblk, "list ATA disks" }, { "reboot", c_reboot, "restart" },
 };
 #define NCMD ((int)(sizeof cmds / sizeof cmds[0]))
 static void cpu_brand(char *o, size_t cap) {
@@ -272,7 +409,7 @@ static void run_line(char *line) {
         if (*p == '"') q = !q;
         else if (*p == '|' && !q && ns < 8) { *p = 0; stage[ns++] = p + 1; }
     }
-    char *in = 0; size_t inlen = 0; int last_redir = 0;
+    char *in = 0; size_t inlen = 0; int last_redir = 0, started = 0;
     for (int s = 0; s < ns; s++) {
         char *argv[MAXARG]; int argc = 0; char *rfile = 0; int append = 0;
         char *p = stage[s];
@@ -294,7 +431,14 @@ static void run_line(char *line) {
         if (argc) {
             int f = 0;
             for (int i = 0; i < NCMD; i++) if (!strcmp(argv[0], cmds[i].name)) { cmds[i].fn(argc, argv, in, inlen); f = 1; break; }
-            if (!f) err(argv[0], "command not found", 0);
+            if (!f) {
+#ifdef __x86_64__
+                if (ns == 1 && !rfile) started = launch(argc, argv);
+                else err(argv[0], "programs cannot be used with | or > yet", 0);
+#else
+                err(argv[0], "command not found", 0);
+#endif
+            }
         }
         kfree(in);
         last_redir = 0; in = 0; inlen = 0;
@@ -308,7 +452,7 @@ static void run_line(char *line) {
     }
     if (!last_redir && in) term_putn(in, inlen);
     kfree(in);
-    if (tcol > 0) newline();
+    if (!started && tcol > 0) newline();
 }
 
 static void prompt_str(char *b, size_t cap) {
@@ -322,6 +466,7 @@ static void prompt_str(char *b, size_t cap) {
 
 void shell_init(void) {
     vfs_init();
+    pfs_mount();                              /* saved files replace the defaults when persistence is set up */
     cwd = vfs_lookup(vfs_root(), "/home/user");
     struct vnode *m = vfs_lookup(vfs_root(), "/etc/motd");
     term_clear();
@@ -329,6 +474,16 @@ void shell_init(void) {
 }
 
 void term_key(char c) {
+#ifdef __x86_64__
+    if (fgpid) {                                   /* a program owns the terminal: Enter delivers a line to its stdin */
+        if (c == 3) { term_puts("^C\n"); proc_interrupt(fgpid); }
+        else if (c == 4) tty_eof();
+        else if (c == '\n') { term_putn(inbuf, inlen); newline(); tty_input(inbuf, inlen); tty_input("\n", 1); inlen = 0; }
+        else if (c == '\b') { if (inlen > 0) inlen--; }
+        else if (c >= 32 && c < 127 && inlen < (int)sizeof inbuf - 1) inbuf[inlen++] = c;
+        return;
+    }
+#endif
     if (c == '\n') {
         char pr[128]; prompt_str(pr, sizeof pr);
         term_puts(pr); term_putn(inbuf, inlen); newline();
@@ -338,6 +493,25 @@ void term_key(char c) {
     } else if (c == '\b') { if (inlen > 0) inlen--; }
     else if (c >= 32 && c < 127 && inlen < (int)sizeof inbuf - 1) inbuf[inlen++] = c;
 }
+
+void shell_poll(void) {
+#ifdef __x86_64__
+    if (fgpid) {
+        int st;
+        if (proc_reap(fgpid, &st)) {
+            fgpid = 0; tty_flush();
+            if (tcol > 0) newline();
+            if (st != 0 && st != 139 && st != 130) {
+                char n[24]; utoa_dec((unsigned long)st, n);
+                term_puts("[exit status "); term_puts(n); term_puts("]\n");
+            }
+            wm_invalidate();
+        }
+    }
+    proc_reap_orphans();
+#endif
+}
+
 
 static const uint32_t pal[8] = { 0, RGB(90, 255, 120), RGB(120, 190, 255), RGB(190, 140, 255),
                                  RGB(255, 210, 90), RGB(130, 134, 146), RGB(255, 100, 100), RGB(225, 225, 230) };
@@ -377,8 +551,11 @@ void term_draw(int x, int y, int w, int h, int maxed) {
     }
     char pr[128], ln[200]; prompt_str(pr, sizeof pr);
     int py = y + 40 + n * 20, px = x + 16;
-    gfx_text(FONT_REGULAR, px, py, pr, RGB(90, 255, 120), 255);
-    px += gfx_text_w(FONT_REGULAR, pr);
+    if (fgpid) { draw_line(px, py, tl[th]); px += gfx_text_w(FONT_REGULAR, tl[th]); }   /* running program: its partial output line */
+    else {
+        gfx_text(FONT_REGULAR, px, py, pr, RGB(90, 255, 120), 255);
+        px += gfx_text_w(FONT_REGULAR, pr);
+    }
     memcpy(ln, inbuf, inlen); ln[inlen] = '_'; ln[inlen + 1] = 0;
     gfx_text(FONT_REGULAR, px, py, ln, RGB(255, 255, 255), 255);
 }

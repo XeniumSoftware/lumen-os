@@ -14,3 +14,4 @@ struct vnode *vfs_create(struct vnode *cwd, const char *path, int type);
 int  vfs_unlink(struct vnode *n);
 int  vfs_write(struct vnode *n, const char *buf, size_t len, int append);
 void vfs_path(struct vnode *n, char *out, size_t cap);
+extern unsigned vfs_gen;

@@ -18,8 +18,20 @@ ASMSRC  := kernel/entry.S kernel/isr.S
 NASMDEF :=
 endif
 
+ONLY64 := vmm proc elf syscall tty
 CSRC := $(wildcard kernel/*.c)
+ifeq ($(ARCH),32)
+CSRC := $(filter-out $(addprefix kernel/,$(addsuffix .c,$(ONLY64))),$(CSRC))
+endif
 OBJ  := $(patsubst kernel/%.c,$(B)/%.o,$(CSRC)) $(patsubst kernel/%.S,$(B)/%.o,$(ASMSRC))
+# user programs (64-bit only): built as static ELF at USER_BASE and embedded into the kernel; vfs_init copies them to /bin
+UPROGS := hello echo cat ls forktest crash spin ps free memtest sleep sh
+UFLAGS := -std=gnu11 -O2 -ffreestanding -fno-stack-protector -fno-pic -fno-pie -mcmodel=large -mno-sse -mno-sse2 -mno-mmx -mno-80387 \
+          -fno-tree-loop-distribute-patterns -nostdlib -static -Ikernel -Iuser -Wl,-N -Wl,-Ttext=0x8000400000 -Wl,--build-id=none -Wl,--no-warn-rwx-segments -s
+UELF := $(patsubst %,build64/user/%.elf,$(UPROGS))
+ifeq ($(ARCH),64)
+OBJ += $(B)/userbin.o
+endif
 HDR  := $(wildcard kernel/*.h)
 
 .PHONY: all both 32 64 run run32 clean
@@ -30,6 +42,12 @@ both: ; $(MAKE) ARCH=64 64bit.img && $(MAKE) ARCH=32 32bit.img
 
 $(B):
 	mkdir -p $@
+build64/user/%.elf: user/%.c user/ulib.c user/ulib.h user/crt0.S kernel/abi.h
+	mkdir -p build64/user && gcc $(UFLAGS) user/crt0.S user/ulib.c $< -o $@
+build64/userbin.c: $(UELF) tools/embed.py
+	mkdir -p build64 && python3 tools/embed.py $@ $(UELF)
+build64/userbin.o: build64/userbin.c
+	gcc $(CFLAGS) -c $< -o $@
 $(B)/%.o: kernel/%.c $(HDR) | $(B)
 	gcc $(CFLAGS) -c $< -o $@
 $(B)/%.o: kernel/%.S | $(B)

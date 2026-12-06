@@ -26,6 +26,6 @@ dap:    db 0x10, 0
         dw S2SECT
         dw 0x7E00, 0
         dq 1
-drive:  db 0
-times 510-($-$$) db 0
+times 509-($-$$) db 0
+drive:  db 0            ; offset 509: only byte stage1 modifies at run time (installer zeroes it)
 dw 0xAA55

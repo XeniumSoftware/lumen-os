@@ -11,7 +11,11 @@ static void io_wait(void) { outb(0x80, 0); }
 /* ---------- GDT / IDT ---------- */
 struct gdtr { uint16_t lim; uintptr_t base; } __attribute__((packed));
 #ifdef __x86_64__
-static uint64_t gdt[3] = { 0, 0x00AF9A000000FFFFull, 0x00CF92000000FFFFull };
+static uint64_t gdt[7] = { 0, 0x00AF9A000000FFFFull, 0x00CF92000000FFFFull, 0x00CFF2000000FFFFull, 0x00AFFA000000FFFFull, 0, 0 };
+/* 0x08 kernel code, 0x10 kernel data, 0x18 user data, 0x20 user code (use selector|3 in ring 3), 0x28 TSS */
+struct tss { uint32_t r0; uint64_t rsp0, rsp1, rsp2, r1, ist[7], r2; uint16_t r3, iomap; } __attribute__((packed));
+static struct tss tss;
+void tss_set_rsp0(uint64_t v) { tss.rsp0 = v; }
 struct idt_ent { uint16_t lo, sel; uint8_t ist, attr; uint16_t mid; uint32_t hi, zero; } __attribute__((packed));
 #else
 static uint64_t gdt[3] = { 0, 0x00CF9A000000FFFFull, 0x00CF92000000FFFFull };
@@ -20,6 +24,9 @@ struct idt_ent { uint16_t lo, sel; uint8_t zero, attr; uint16_t hi; } __attribut
 static struct idt_ent idt[256];
 extern void (*isr_table[32])(void);
 extern void isr_irq0(void), isr_irq1(void), isr_irq12(void), isr_spurious(void);
+#ifdef __x86_64__
+extern void isr_syscall(void);
+#endif
 
 static void set_gate(int v, void (*fn)(void)) {
     uintptr_t a = (uintptr_t)fn;
@@ -35,7 +42,13 @@ static void hex(uint64_t v) {
     for (int i = 60; i >= 0; i -= 4) b[n++] = "0123456789ABCDEF"[(v >> i) & 15];
     b[n] = 0; serial_puts(b);
 }
+#ifdef __x86_64__
+extern void proc_fault(unsigned long vec, unsigned long err, unsigned long rip, unsigned long cr2) __attribute__((noreturn));
+void exc_handler(unsigned long vec, unsigned long err, unsigned long rip, unsigned long cr2, unsigned long cs) {
+    if (cs & 3) proc_fault(vec, err, rip, cr2);          /* a user program misbehaved: kill it, the system carries on */
+#else
 void exc_handler(unsigned long vec, unsigned long err, unsigned long rip, unsigned long cr2) {
+#endif
     serial_puts("lumen: EXCEPTION vec="); hex(vec); serial_puts(" err="); hex(err);
     serial_puts(" rip="); hex(rip); serial_puts(" cr2="); hex(cr2); serial_puts("\n");
 }
@@ -57,6 +70,15 @@ void idt_init(void) {
     set_gate(0x20, isr_irq0);
     set_gate(0x21, isr_irq1);
     set_gate(0x2C, isr_irq12);
+#ifdef __x86_64__
+    set_gate(0x80, isr_syscall);
+    idt[0x80].attr = 0xEE;                       /* DPL 3: user programs may "int 0x80" */
+    uint64_t tb = (uint64_t)(uintptr_t)&tss, tl = sizeof tss - 1;
+    gdt[5] = (tl & 0xFFFF) | ((tb & 0xFFFFFF) << 16) | (0x89ull << 40) | (((tl >> 16) & 0xF) << 48) | (((tb >> 24) & 0xFF) << 56);
+    gdt[6] = tb >> 32;
+    tss.iomap = sizeof tss;
+    asm volatile("ltr %%ax" :: "a"(0x28));
+#endif
     struct gdtr id = { sizeof idt - 1, (uintptr_t)idt };
     asm volatile("lidt %0" :: "m"(id));
     /* remap PIC: master 0x20, slave 0x28; unmask only cascade, kbd, mouse */

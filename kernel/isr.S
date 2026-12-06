@@ -47,6 +47,7 @@ exc_common:
     mov 8(%rsp), %rsi      /* error code */
     mov 16(%rsp), %rdx     /* rip */
     mov %cr2, %rcx
+    mov 24(%rsp), %r8      /* saved cs: user-mode fault or kernel one? */
     call exc_handler
 1:  cli
     hlt
@@ -62,10 +63,44 @@ exc_common:
     pop %rdi; pop %rsi; pop %rdx; pop %rcx; pop %rax
     iretq
 .endm
-IRQ isr_irq0, irq_timer
+/* timer: after the tick, a task interrupted in user mode may be preempted */
+.global isr_irq0
+isr_irq0:
+    push %rax; push %rcx; push %rdx; push %rsi; push %rdi
+    push %r8;  push %r9;  push %r10; push %r11
+    call irq_timer
+    testb $3, 80(%rsp)     /* saved CS (9 regs = 72 bytes, then rip, cs) */
+    jz 1f
+    call sched_preempt
+1:  pop %r11; pop %r10; pop %r9; pop %r8
+    pop %rdi; pop %rsi; pop %rdx; pop %rcx; pop %rax
+    iretq
 IRQ isr_irq1, irq_keyboard
 IRQ isr_irq12, irq_mouse
 IRQ isr_spurious, irq_spurious
+
+.global isr_syscall
+isr_syscall:               /* int 0x80 from ring 3: build struct regs on the kernel stack */
+    push %rax; push %rcx; push %rdx; push %rbx; push %rbp; push %rsi; push %rdi
+    push %r8;  push %r9;  push %r10; push %r11; push %r12; push %r13; push %r14; push %r15
+    mov %rsp, %rdi
+    call syscall_dispatch
+.global ret_to_user
+ret_to_user:               /* also the first thing a new or forked task runs */
+    pop %r15; pop %r14; pop %r13; pop %r12; pop %r11; pop %r10; pop %r9; pop %r8
+    pop %rdi; pop %rsi; pop %rbp; pop %rbx; pop %rdx; pop %rcx; pop %rax
+    iretq
+
+/* void ctx_switch(uint64_t *save_rsp, uint64_t new_rsp) */
+.global ctx_switch
+ctx_switch:
+    pushfq
+    push %rbx; push %rbp; push %r12; push %r13; push %r14; push %r15
+    mov %rsp, (%rdi)
+    mov %rsi, %rsp
+    pop %r15; pop %r14; pop %r13; pop %r12; pop %rbp; pop %rbx
+    popfq
+    ret
 
 .global isr_table
 .section .rodata

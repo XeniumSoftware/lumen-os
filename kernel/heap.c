@@ -4,6 +4,7 @@
 struct blk { size_t sz; struct blk *next; int free; } __attribute__((aligned(16)));
 extern char __bss_end[];
 static struct blk *head;
+uintptr_t heap_end(void) { return (uintptr_t)head + HEAP_SZ; }
 static size_t used, total;
 
 void heap_init(void) {

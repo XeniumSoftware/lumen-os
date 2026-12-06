@@ -2,6 +2,8 @@
 #include "gfx.h"
 #include "lib.h"
 #include "vfs.h"
+#include "net.h"
+#include "wm.h"
 
 #ifdef __x86_64__
 #define ARCHSTR "64-bit"
@@ -34,11 +36,11 @@ static const char about_page[] =
  "<ul><li>xenium:// pages and local files</li><li>Headings, paragraphs, lists, links, rules</li>"
  "<li>Back, forward, reload, scrolling</li></ul>"
  "<h2>Not yet</h2>"
- "<ul><li>http and https (Lumen has no network stack yet)</li><li>Images, CSS, JavaScript</li></ul>"
+ "<ul><li>http and https (http:// and https:// load (https is encrypted but the certificate is not checked))</li><li>Images, CSS, JavaScript</li></ul>"
  "<p><a href=\"xenium://home\">Back to start page</a></p>";
 static const char err_net[] =
- "<h1>Can't reach that address</h1><p>Lumen OS has no network stack yet, so http and https pages can't load. "
- "Local files and xenium:// pages work.</p><p><a href=\"xenium://home\">Go to start page</a></p>";
+ "<h1>Can't reach that address</h1><p>That does not look like a web address. Try http://host/path, a file path, or xenium://home.</p>"
+ "<p><a href=\"xenium://home\">Go to start page</a></p>";
 static const char err_404[] =
  "<h1>Page not found</h1><p>Nothing exists at that address.</p><p><a href=\"xenium://home\">Go to start page</a></p>";
 
@@ -66,6 +68,13 @@ static void normalise(const char *in, char *out) {
 static void resolve(const char *href, char *out) {
     if (has(href, "://")) cpy(out, href, URLN);
     else if (href[0] == '/') { cpy(out, "file://", URLN); cpy(out + 7, href, URLN - 7); }
+    else if (!strncmp(url, "http://", 7)) {
+        char t[URLN]; cpy(t, url, URLN);
+        if (href[0] == '/') { char *p = t + 7; while (*p && *p != '/') p++; *p = 0; }
+        else { size_t l = strlen(t); char *q = t + 7; while (*q && *q != '/') q++; if (!*q) { t[l] = '/'; t[l + 1] = 0; l++; } l = strlen(t); while (l > 7 && t[l - 1] != '/') l--; t[l] = 0; }
+        size_t l = strlen(t), r = strlen(href); if (l + r >= URLN) r = URLN - l - 1;
+        memcpy(t + l, href, r); t[l + r] = 0; cpy(out, t, URLN);
+    }
     else if (!strncmp(url, "file://", 7)) {
         size_t l = strlen(url); while (l > 7 && url[l - 1] != '/') l--;
         char t[URLN]; if (l >= URLN - 1) l = URLN - 2;
@@ -73,6 +82,27 @@ static void resolve(const char *href, char *out) {
         size_t r = strlen(href); if (l + r >= URLN) r = URLN - l - 1;
         memcpy(t + l, href, r); t[l + r] = 0; cpy(out, t, URLN);
     } else cpy(out, href, URLN);
+}
+/* ---- http:// pages: fetched in the background; the page shows "Loading" until the reply arrives ---- */
+static enum { NP_NONE, NP_LOADING, NP_OK, NP_ERR } np_state;
+static char np_url[URLN], np_err[120], np_page[700];
+static uint8_t *np_body; static size_t np_len; static unsigned np_gen;
+static void np_done(void *ctx, int status, const uint8_t *body, size_t len, const char *err) {
+    if ((unsigned)(uintptr_t)ctx != np_gen) return;                    /* the user already went somewhere else */
+    kfree(np_body); np_body = 0; np_len = 0;
+    if (!status) { np_state = NP_ERR; cpy(np_err, err ? err : "failed", sizeof np_err); }
+    else {
+        if (len > 400000) len = 400000;
+        np_body = kmalloc(len + 1);
+        if (np_body) { memcpy(np_body, body, len); np_body[len] = 0; np_len = len; np_state = NP_OK; }
+        else { np_state = NP_ERR; cpy(np_err, "out of memory", sizeof np_err); }
+        if (status >= 400 && !len) { np_state = NP_ERR; cpy(np_err, "the server returned an error", sizeof np_err); }
+    }
+    wm_invalidate_app(2);
+}
+static void np_start(void) {
+    np_gen++; np_state = NP_LOADING; cpy(np_url, url, URLN);
+    http_get(url, np_done, (void *)(uintptr_t)np_gen);
 }
 static void go(const char *u, int push) {
     normalise(u, url);
@@ -82,6 +112,7 @@ static void go(const char *u, int push) {
         cpy(hist[hn++], url, URLN); hp = hn - 1;
     }
     scroll = 0; editing = 0; cpy(ed, url, URLN); edn = strlen(ed);
+    if (!strncmp(url, "http://", 7) || !strncmp(url, "https://", 8)) np_start(); else np_gen++;
 }
 void browser_init(void) { hn = hp = 0; go("xenium://home", 1); }
 
@@ -98,6 +129,15 @@ static const char *fetch(size_t *len, int *html) {
             *html = (i < f->size && d[i] == '<');
             return d;
         }
+    } else if (!strncmp(url, "http://", 7) || !strncmp(url, "https://", 8)) {
+        if (np_state == NP_OK && np_body && !strcmp(np_url, url)) {
+            *len = np_len; size_t i = 0; while (i < np_len && (np_body[i] == ' ' || np_body[i] == '\n' || np_body[i] == '\r')) i++;
+            *html = (i < np_len && np_body[i] == '<');
+            return (const char *)np_body;
+        }
+        if (np_state == NP_LOADING) strcpy(np_page, "<h1>Loading...</h1><p>Waiting for the server.</p>");
+        else { strcpy(np_page, "<h1>Can't load this page</h1><p>"); strcpy(np_page + strlen(np_page), np_err); strcpy(np_page + strlen(np_page), "</p><p><a href=\"xenium://home\">Go to start page</a></p>"); }
+        s = np_page;
     } else if (has(url, "://") || has(url, ".")) s = err_net;
     else s = err_404;
     *len = strlen(s);

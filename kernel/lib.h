@@ -14,3 +14,7 @@ void heap_init(void);
 void *kmalloc(size_t n);
 void kfree(void *p);
 void heap_stats(size_t *used, size_t *total);
+char *strcpy(char *, const char *);
+char *strncpy_(char *dst, const char *src, size_t max);   /* copies at most max chars and always terminates */
+void utoa_dec(unsigned long v, char *out);
+uintptr_t heap_end(void);
