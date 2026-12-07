@@ -104,6 +104,8 @@ void pfs_mount(void) {
         wipe(vfs_root());
         if (deser(pl[best], h[best].bytes, h[best].nodes)) { status = "snapshot damaged"; }
         else { mounted = 1; active = best; seq = h[best].seq; status = "mounted (files persist)"; }
+    } else {
+        pfs_format();
     }
     kfree(pl[0]); kfree(pl[1]);
     saved_gen = seen_gen = vfs_gen;

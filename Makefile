@@ -48,7 +48,9 @@ build64/userbin.c: $(UELF) tools/embed.py
 	mkdir -p build64 && python3 tools/embed.py $@ $(UELF)
 build64/userbin.o: build64/userbin.c
 	gcc $(CFLAGS) -c $< -o $@
-$(B)/%.o: kernel/%.c $(HDR) | $(B)
+kernel/icons_data.h: tools/gen_icons.py $(wildcard icons/*.png)
+	python3 tools/gen_icons.py icons kernel/icons_data.h
+$(B)/%.o: kernel/%.c $(HDR) kernel/icons_data.h | $(B)
 	gcc $(CFLAGS) -c $< -o $@
 $(B)/%.o: kernel/%.S | $(B)
 	gcc $(CFLAGS) -c $< -o $@

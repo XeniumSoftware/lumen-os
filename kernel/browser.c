@@ -3,6 +3,7 @@
 #include "lib.h"
 #include "vfs.h"
 #include "net.h"
+#include "browser_css_js.h"
 #include "wm.h"
 
 #ifdef __x86_64__
@@ -46,7 +47,7 @@ static const char err_404[] =
 
 static char url[URLN], hist[HN][URLN], ed[URLN];
 static int selall, hn, hp, edn, editing, scroll, total, viewh;
-static struct { int x, y, w, h, l; } hits[MAXH];
+static struct { int x, y, w, h, l, oc; } hits[MAXH];
 static int nh, nl;
 static char links[MAXL][96];
 
@@ -111,7 +112,7 @@ static void go(const char *u, int push) {
         if (hn == HN) { for (int i = 1; i < HN; i++) memcpy(hist[i - 1], hist[i], URLN); hn--; }
         cpy(hist[hn++], url, URLN); hp = hn - 1;
     }
-    scroll = 0; editing = 0; cpy(ed, url, URLN); edn = strlen(ed);
+    scroll = 0; editing = 0; page_js_ran = 0; cpy(ed, url, URLN); edn = strlen(ed);
     if (!strncmp(url, "http://", 7) || !strncmp(url, "https://", 8)) np_start(); else np_gen++;
 }
 void browser_init(void) { hn = hp = 0; go("xenium://home", 1); }
@@ -141,12 +142,34 @@ static const char *fetch(size_t *len, int *html) {
     } else if (has(url, "://") || has(url, ".")) s = err_net;
     else s = err_404;
     *len = strlen(s);
+    if (*html && s != np_page) {
+        if (!page_js_ran) {
+            page_len = *len < PAGE_CAP - 1 ? *len : PAGE_CAP - 1;
+            memcpy(page_buf, s, page_len); page_buf[page_len] = 0;
+            js_reset();
+            /* Run <script> blocks once on load */
+            for (size_t i = 0; i + 8 < page_len; i++) {
+                if (!strncmp(page_buf + i, "<script>", 8) || !strncmp(page_buf + i, "<script ", 8)) {
+                    size_t j = i + 7; while (j < page_len && page_buf[j] != '>') j++;
+                    if (j < page_len) j++;
+                    size_t k = j; while (k + 9 <= page_len && strncmp(page_buf + k, "</script>", 9)) k++;
+                    js_exec(page_buf + j, k - j);
+                    i = k + 8;
+                }
+            }
+            page_js_ran = 1;
+        }
+        *len = page_len;
+        return page_buf;
+    }
     return s;
 }
 
 /* ---------- layout / render ---------- */
-static int lx0, ly0, lbot, lmaxw, lcx, lcy, lfont, lind, llink, lcurh, lskip, ldraw;
+static int lx0, ly0, lbot, lmaxw, lcx, lcy, lfont, lind, llink, loc, lcurh, lskip, ldraw;
 static uint32_t lcol;
+static struct css_style cur_st, st_stack[16];
+static int st_sp;
 static int lh(void) { return fonts[lfont].h + 8; }
 static void newline(void) { if (lcx > 0) { lcy += lcurh; lcx = 0; } }
 static int visible(int hh) { return ldraw && lcy >= ly0 && lcy + hh <= lbot; }
@@ -154,11 +177,20 @@ static void word(const char *w) {
     int ww = gfx_text_w(lfont, w), sp = gfx_text_w(lfont, " "), hh = lh();
     if (lcx > 0 && lcx + ww > lmaxw - lind) newline();
     int x = lx0 + lind + lcx;
+    if (lcx == 0 && cur_st.has_align) {
+        if (cur_st.align == 1) x = lx0 + (lmaxw - ww) / 2;
+        else if (cur_st.align == 2) x = lx0 + lmaxw - ww;
+    }
     if (visible(hh)) {
+        if (cur_st.has_bg) gfx_rect(x - 2, lcy - 2, ww + 4, hh, cur_st.bg, 255);
+        if (cur_st.has_border) {
+            gfx_rect(x - 3, lcy - 3, ww + 6, 1, cur_st.border_col, 255);
+            gfx_rect(x - 3, lcy + hh - 2, ww + 6, 1, cur_st.border_col, 255);
+        }
         gfx_text(lfont, x, lcy, w, lcol, 255);
-        if (llink >= 0) {
-            gfx_rect(x, lcy + hh - 6, ww, 1, lcol, 255);
-            if (nh < MAXH) hits[nh++] = (typeof(hits[0])){ x, lcy, ww, hh, llink };
+        if (llink >= 0 || loc >= 0) {
+            if (llink >= 0) gfx_rect(x, lcy + hh - 6, ww, 1, lcol, 255);
+            if (nh < MAXH) hits[nh++] = (typeof(hits[0])){ x, lcy, ww, hh, llink, loc };
         }
     }
     lcx += ww + sp; lcurh = hh;
@@ -169,48 +201,183 @@ static void tagname(const char *t, char *name, int *closing) {
     while (*t && *t != ' ' && *t != '/' && *t != '>' && i < 11) { char c = *t++; name[i++] = (c >= 'A' && c <= 'Z') ? c + 32 : c; }
     name[i] = 0;
 }
+static char unicode_to_ascii(uint32_t cp) {
+    if (cp >= 32 && cp < 127) return (char)cp;
+    if (cp == 0xA0) return ' ';
+    if (cp == 0x2013 || cp == 0x2014) return '-';
+    if (cp == 0x2018 || cp == 0x2019) return '\'';
+    if (cp == 0x201C || cp == 0x201D) return '"';
+    if (cp == 0x2022) return '*';
+    if (cp == 0x2026) return '.';
+    if (cp == 0x20AC) return 'E';
+    if (cp == 0xA9) return 'C';
+    if (cp == 0xAE) return 'R';
+    /* Latin-1 Supplement (0xC0..0xFF) */
+    static const char l1[] =
+        "AAAAAAACEEEEIIII"
+        "DNOOOOOxOUUUUYTs"
+        "aaaaaaaceeeeiiii"
+        "dnooooo/ouuuuyty";
+    if (cp >= 0xC0 && cp <= 0xFF) return l1[cp - 0xC0];
+    /* Latin Extended-A (0x100..0x17F) */
+    static const char lxa[] =
+        "AaAaAaCcCcCcCcDd"
+        "DdEeEeEeEeEeGgGg"
+        "GgGgHhHhIiIiIiIi"
+        "IiJjJjKkLlLlLlLl"
+        "LlNnNnNnNnOoOoOo"
+        "OoRrRrRrSsSsSsSs"
+        "TtTtTtUuUuUuUuUu"
+        "UuWwYyYZzZzZz";
+    if (cp >= 0x100 && cp <= 0x17E) return lxa[cp - 0x100];
+    return '?';
+}
+
+static int decode_entity(const char *s, size_t n, size_t *adv, uint32_t *cp) {
+    if (n < 3 || s[0] != '&') return 0;
+    size_t i = 1;
+    while (i < n && i < 12 && s[i] != ';' && s[i] != ' ' && s[i] != '<') i++;
+    if (i >= n || s[i] != ';') return 0;
+    *adv = i + 1;
+    if (s[1] == '#') {
+        uint32_t v = 0;
+        if (s[2] == 'x' || s[2] == 'X') {
+            for (size_t k = 3; k < i; k++) {
+                int h = css_hex(s[k]); if (h < 0) return 0;
+                v = (v << 4) | (uint32_t)h;
+            }
+        } else {
+            for (size_t k = 2; k < i; k++) {
+                if (s[k] < '0' || s[k] > '9') return 0;
+                v = v * 10 + (uint32_t)(s[k] - '0');
+            }
+        }
+        *cp = v; return 1;
+    }
+    size_t len = i - 1;
+    if (len == 3 && !strncmp(s + 1, "amp", 3)) { *cp = '&'; return 1; }
+    if (len == 2 && !strncmp(s + 1, "lt", 2)) { *cp = '<'; return 1; }
+    if (len == 2 && !strncmp(s + 1, "gt", 2)) { *cp = '>'; return 1; }
+    if (len == 4 && !strncmp(s + 1, "quot", 4)) { *cp = '"'; return 1; }
+    if (len == 4 && !strncmp(s + 1, "apos", 4)) { *cp = '\''; return 1; }
+    if (len == 4 && !strncmp(s + 1, "nbsp", 4)) { *cp = ' '; return 1; }
+    if (len == 5 && !strncmp(s + 1, "ndash", 5)) { *cp = 0x2013; return 1; }
+    if (len == 5 && !strncmp(s + 1, "mdash", 5)) { *cp = 0x2014; return 1; }
+    if (len == 5 && !strncmp(s + 1, "lsquo", 5)) { *cp = 0x2018; return 1; }
+    if (len == 5 && !strncmp(s + 1, "rsquo", 5)) { *cp = 0x2019; return 1; }
+    if (len == 5 && !strncmp(s + 1, "ldquo", 5)) { *cp = 0x201C; return 1; }
+    if (len == 5 && !strncmp(s + 1, "rdquo", 5)) { *cp = 0x201D; return 1; }
+    if (len == 6 && !strncmp(s + 1, "hellip", 6)) { *cp = 0x2026; return 1; }
+    if (len == 4 && !strncmp(s + 1, "copy", 4)) { *cp = 0xA9; return 1; }
+    if (len == 3 && !strncmp(s + 1, "reg", 3)) { *cp = 0xAE; return 1; }
+    if (len == 4 && !strncmp(s + 1, "euro", 4)) { *cp = 0x20AC; return 1; }
+    return 0;
+}
+
+static void attr_get(const char *tag, const char *attr, char *out, size_t cap) {
+    out[0] = 0;
+    char pat[32]; size_t al = strlen(attr); if (al > 28) return;
+    memcpy(pat, attr, al); pat[al] = '='; pat[al + 1] = 0;
+    const char *p = strstr(tag, pat);
+    if (!p) return;
+    p += al + 1;
+    char q = (*p == '"' || *p == '\'') ? *p++ : 0;
+    size_t i = 0;
+    while (*p && (q ? *p != q : (*p != ' ' && *p != '>')) && i < cap - 1) out[i++] = *p++;
+    out[i] = 0;
+}
 static void layout(const char *s, size_t n, int html) {
     char wb[64]; int wn = 0;
+    memset(&cur_st, 0, sizeof(cur_st)); st_sp = 0; loc = -1; n_onclick = 0;
     #define FLUSH() do { if (wn) { wb[wn] = 0; if (!lskip) word(wb); wn = 0; } } while (0)
     for (size_t i = 0; i < n; i++) {
         char c = s[i];
         if (html && c == '<') {
             FLUSH();
             size_t j = i + 1; while (j < n && s[j] != '>') j++;
-            char tag[160]; size_t tl = j - i - 1; if (tl > 159) tl = 159;
+            char tag[256]; size_t tl = j - i - 1; if (tl > 255) tl = 255;
             memcpy(tag, s + i + 1, tl); tag[tl] = 0;
             char nm[12]; int cl; tagname(tag, nm, &cl);
+            if (!strcmp(nm, "style") && !cl) {
+                size_t k = j + 1;
+                while (k + 8 <= n && strncmp(s + k, "</style>", 8)) k++;
+                css_parse_sheet(s + j + 1, k - (j + 1));
+                i = k + 7; continue;
+            }
+            if (!strcmp(nm, "title") || !strcmp(nm, "style") || !strcmp(nm, "script")) { lskip = !cl; i = j; continue; }
+            if (!cl) {
+                if (st_sp < 16) st_stack[st_sp++] = cur_st;
+                char id[32], cls[32], inl[160], oc[160];
+                attr_get(tag, "id", id, sizeof(id));
+                attr_get(tag, "class", cls, sizeof(cls));
+                attr_get(tag, "style", inl, sizeof(inl));
+                attr_get(tag, "onclick", oc, sizeof(oc));
+                css_apply(nm, id, cls, inl, &cur_st);
+                if (cur_st.has_color) lcol = cur_st.color;
+                if (cur_st.has_font) lfont = cur_st.font;
+                if (cur_st.has_bold && cur_st.bold && lfont == FONT_REGULAR) lfont = FONT_BOLD;
+                if (cur_st.mt + cur_st.pt > 0) { newline(); lcy += cur_st.mt + cur_st.pt; }
+                if (cur_st.ml + cur_st.pl > 0) lind += cur_st.ml + cur_st.pl;
+                if (oc[0] && n_onclick < MAX_ONCLICK) {
+                    cpy(onclicks[n_onclick], oc, 160);
+                    loc = n_onclick++;
+                }
+            }
             if (!strcmp(nm, "h1") || !strcmp(nm, "h2")) {
                 newline(); if (lcy > ly0 - scroll) lcy += 8;
-                if (!cl) { lfont = nm[1] == '1' ? FONT_TITLE : FONT_BOLD; } else { lfont = FONT_REGULAR; lcy += 6; }
-            } else if (!strcmp(nm, "p")) { newline(); if (!cl) lcy += 6; }
+                if (!cl) { if (!cur_st.has_font) lfont = nm[1] == '1' ? FONT_TITLE : FONT_BOLD; }
+                else { lfont = FONT_REGULAR; lcy += 6; }
+            } else if (!strcmp(nm, "p") || !strcmp(nm, "div")) { newline(); if (!cl) lcy += 6; }
             else if (!strcmp(nm, "br")) newline();
             else if (!strcmp(nm, "ul") || !strcmp(nm, "ol")) { newline(); lind = cl ? 0 : 28; }
             else if (!strcmp(nm, "li") && !cl) { newline(); if (visible(lh())) gfx_circle(lx0 + 12, lcy + lh() / 2 - 2, 3, INK, 255); }
             else if (!strcmp(nm, "hr")) { newline(); if (visible(4)) gfx_rect(lx0, lcy + 4, lmaxw, 1, RGB(200, 202, 210), 255); lcy += 12; }
-            else if (!strcmp(nm, "title") || !strcmp(nm, "style") || !strcmp(nm, "script")) lskip = !cl;
             else if (!strcmp(nm, "a")) {
                 if (cl) { llink = -1; lcol = INK; }
                 else {
                     char *h = strstr(tag, "href=\"");
                     if (h && nl < MAXL) {
                         h += 6; int k = 0; while (h[k] && h[k] != '"' && k < 95) { links[nl][k] = h[k]; k++; }
-                        links[nl][k] = 0; llink = nl++; lcol = BLUE;
+                        links[nl][k] = 0; llink = nl++; if (!cur_st.has_color) lcol = BLUE;
                     }
                 }
+            }
+            if (cl) {
+                if (cur_st.mb + cur_st.pb > 0) { newline(); lcy += cur_st.mb + cur_st.pb; }
+                if (st_sp > 0) cur_st = st_stack[--st_sp];
+                lcol = cur_st.has_color ? cur_st.color : (llink >= 0 ? BLUE : INK);
+                lfont = cur_st.has_font ? cur_st.font : (cur_st.has_bold && cur_st.bold ? FONT_BOLD : FONT_REGULAR);
+                lind = cur_st.ml + cur_st.pl;
+                loc = -1;
             }
             i = j;
         } else if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
             FLUSH();
             if (!html && c == '\n') { if (lcx == 0) lcy += lh() / 2; newline(); }
-        } else if (c >= 32 && c < 127 && wn < 62) {
+        } else if ((unsigned char)c >= 32 && wn < 62) {
             if (html && c == '&') {
-                if (!strncmp(s + i, "&amp;", 5)) { c = '&'; i += 4; }
-                else if (!strncmp(s + i, "&lt;", 4)) { c = '<'; i += 3; }
-                else if (!strncmp(s + i, "&gt;", 4)) { c = '>'; i += 3; }
-                else if (!strncmp(s + i, "&nbsp;", 6)) { FLUSH(); i += 5; continue; }
+                size_t adv = 0; uint32_t cp = 0;
+                if (decode_entity(s + i, n - i, &adv, &cp)) {
+                    i += adv - 1;
+                    if (cp == ' ' || cp == 0xA0) { FLUSH(); continue; }
+                    c = unicode_to_ascii(cp);
+                }
+            } else if ((unsigned char)c >= 0x80) {
+                unsigned char u0 = (unsigned char)c;
+                uint32_t cp = '?';
+                if ((u0 & 0xE0) == 0xC0 && i + 1 < n) {
+                    cp = ((u0 & 0x1F) << 6) | ((unsigned char)s[i + 1] & 0x3F);
+                    i += 1;
+                } else if ((u0 & 0xF0) == 0xE0 && i + 2 < n) {
+                    cp = ((u0 & 0x0F) << 12) | (((unsigned char)s[i + 1] & 0x3F) << 6) | ((unsigned char)s[i + 2] & 0x3F);
+                    i += 2;
+                } else if ((u0 & 0xF8) == 0xF0 && i + 3 < n) {
+                    cp = ((u0 & 0x07) << 18) | (((unsigned char)s[i + 1] & 0x3F) << 12) | (((unsigned char)s[i + 2] & 0x3F) << 6) | ((unsigned char)s[i + 3] & 0x3F);
+                    i += 3;
+                }
+                c = unicode_to_ascii(cp);
             }
-            wb[wn++] = c;
+            if ((unsigned char)c >= 32 && (unsigned char)c < 127) wb[wn++] = c;
         }
     }
     FLUSH();
@@ -274,7 +441,8 @@ void browser_click(int mx, int my, int wx, int wy, int ww) {
     editing = 0;
     for (int i = 0; i < nh; i++)
         if (mx >= hits[i].x && mx < hits[i].x + hits[i].w && my >= hits[i].y && my < hits[i].y + hits[i].h) {
-            char u[URLN]; resolve(links[hits[i].l], u); go(u, 1); return;
+            if (hits[i].oc >= 0) { js_exec(onclicks[hits[i].oc], strlen(onclicks[hits[i].oc])); return; }
+            if (hits[i].l >= 0) { char u[URLN]; resolve(links[hits[i].l], u); go(u, 1); return; }
         }
 }
 

@@ -134,10 +134,16 @@ void irq_keyboard(void) {
     if ((st & 1) && !(st & 0x20)) {
         uint8_t sc = inb(0x60);
         if (sc == 0xE0 || sc == 0xE1) ext = 1;
-        else if (ext) {                            /* arrows: 0x1C up, 0x1D down, 0x1E left, 0x1F right */
+        else if (ext) {                            /* arrows: 0x1C-0x1F, Win: 0x80 */
             ext = 0;
-            char a = 0;
-            if (!(sc & 0x80)) a = sc == 0x48 ? 0x1C : sc == 0x50 ? 0x1D : sc == 0x4B ? 0x1E : sc == 0x4D ? 0x1F : 0;
+            unsigned char a = 0;
+            if (!(sc & 0x80)) {
+                if (sc == 0x48) a = 0x1C;
+                else if (sc == 0x50) a = 0x1D;
+                else if (sc == 0x4B) a = 0x1E;
+                else if (sc == 0x4D) a = 0x1F;
+                else if (sc == 0x5B || sc == 0x5C) a = 0x80;
+            }
             unsigned n = (kqh + 1) & 63;
             if (a && n != kqt) { kq[kqh] = a; kqh = n; }
         }
